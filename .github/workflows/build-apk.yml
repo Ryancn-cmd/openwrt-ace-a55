@@ -81,10 +81,12 @@ jobs:
           sudo install -m 0755 "$workdir/sbin/apk.static" /usr/local/bin/apk
           apk --version
 
-      - name: Build aarch64_cortex-a55 APK
+      - name: Build aarch64_cortex-a53 APK
         env:
           VER: ${{ steps.version.outputs.version }}
-          ARCH: aarch64_cortex-a55
+          # PT1500-H10 2.5G（rtl9617c）：CPU 是 Cortex-A55，但 OpenONU 固件的
+          # CPU_TYPE:=cortex-a53，/etc/apk/arch 对应的包架构是 aarch64_cortex-a53。
+          ARCH: aarch64_cortex-a53
           GOARCH: arm64
           APK: /usr/local/bin/apk
         shell: bash
@@ -102,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           apk --version
-          test -f "dist/ace_${VER}_aarch64_cortex-a55.apk"
+          test -f "dist/ace_${VER}_aarch64_cortex-a53.apk"
           test -f "dist/luci-app-ace_${VER}_noarch.apk"
           for f in dist/*.apk; do
             echo "== $f"
@@ -149,20 +151,33 @@ jobs:
           (cd dist && sha256sum -c checksums.txt)
           assets=(dist/*.apk dist/checksums.txt)
           NOTES=$(printf '%s\n' \
-            "ACE ${VERSION} for OpenWrt / ImmortalWrt 25.12+ (apk-tools 3, aarch64_cortex-a55)." \
+            "ACE ${VERSION} for OpenWrt / ImmortalWrt / OpenONU 25.12+ (apk-tools 3, aarch64_cortex-a53)." \
             "" \
-            "- ace_${VERSION}_aarch64_cortex-a55.apk: engine + service" \
+            "- ace_${VERSION}_aarch64_cortex-a53.apk: engine + service" \
             "- luci-app-ace_${VERSION}_noarch.apk: LuCI interface" \
             "" \
             "Install on the router:" \
-            "  apk add --allow-untrusted ace_${VERSION}_aarch64_cortex-a55.apk luci-app-ace_${VERSION}_noarch.apk" \
+            "  apk add --allow-untrusted ace_${VERSION}_aarch64_cortex-a53.apk luci-app-ace_${VERSION}_noarch.apk" \
             "" \
             "Verify downloads: sha256sum -c checksums.txt")
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # 更新已有 Release 时先删掉本次构建不再产出的旧资产
+            # （例如早期误用 aarch64_cortex-a55 发布的包），再覆盖同名资产。
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
+              keep=0
+              for asset in "${assets[@]}"; do
+                [ "$old" = "$(basename "$asset")" ] && keep=1
+              done
+              [ "$keep" = "1" ] || gh release delete-asset "$TAG" "$old" --yes
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "ACE ${VERSION} APK (aarch64_cortex-a53)" \
+              --notes "$NOTES"
           else
             gh release create "$TAG" "${assets[@]}" \
               --target "$GITHUB_SHA" \
-              --title "ACE ${VERSION} APK (aarch64_cortex-a55)" \
+              --title "ACE ${VERSION} APK (aarch64_cortex-a53)" \
               --notes "$NOTES"
           fi
