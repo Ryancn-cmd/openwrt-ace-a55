@@ -256,11 +256,3 @@ PYCHK
 echo
 echo "产物："
 ls -la "$DIST"
-
-- name: Create Release
-  uses: softprops/action-gh-release@v2
-  with:
-    files: |
-      dist/*.apk
-      dist/checksums.txt
-    generate_release_notes: true
