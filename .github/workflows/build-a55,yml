@@ -1,0 +1,33 @@
+name: Build ACE A55 IPK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build_a55:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.21"
+          cache-dependency-path: engine/go.sum
+
+      - name: Build A55 ipk
+        env:
+          ARCH: aarch64_cortex-a55
+          VER: 1.2.1
+        run: |
+          chmod +x ./build-ipk.sh
+          ./build-ipk.sh
+
+      - name: Upload ipk artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-ace-a55-ipk
+          path: dist/*.ipk
