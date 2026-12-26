@@ -1,4 +1,4 @@
-name: Build ACE A55 IPK
+name: Build ACE A55 APK
 
 on:
   workflow_dispatch:
@@ -12,22 +12,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.21"
-          cache-dependency-path: engine/go.sum
-
-      - name: Build A55 ipk
-        env:
-          ARCH: aarch64_cortex-a55
-          VER: 1.2.1
+      - name: Build APK in Alpine edge (apk-tools v3)
         run: |
-          chmod +x ./build-ipk.sh
-          ./build-ipk.sh
+          docker run --rm -v "$PWD:/src" -w /src alpine:edge sh -c '
+            apk add --no-cache go python3 &&
+            chmod +x ./build-ipk.sh &&
+            ARCH=aarch64_cortex-a55 VER=1.2.1 ./build-ipk.sh
+          '
 
-      - name: Upload ipk artifacts
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-ace-a55-ipk
-          path: dist/*.ipk
+          name: openwrt-ace-a55-apk
+          path: dist/*.apk
