@@ -14,10 +14,10 @@ STAGE=$ROOT/build
 # 交叉编译需要 go 工具链；默认取 PATH 里的 go，可用 GO= 覆盖。
 GO=${GO:-$(command -v go 2>/dev/null || echo go)}
 
-# 检查 apk mkpkg 是否可用（apk-tools v3）
-if ! command -v apk >/dev/null 2>&1 || ! apk mkpkg --help >/dev/null 2>&1; then
-	echo "错误：未找到 apk-tools v3 的 `apk mkpkg`。" >&2
-	echo "请在 Alpine edge 容器 / OpenWrt 25.12 SDK 环境中运行本脚本。" >&2
+# 检查 apk 是否存在（不要用 apk mkpkg --help 的退出码判断，且避免双引号里的反引号被执行）。
+if ! command -v apk >/dev/null 2>&1; then
+	echo '错误：未找到 apk 命令。' >&2
+	echo '请在 Alpine edge 容器 / OpenWrt 25.12 SDK 环境中运行本脚本。' >&2
 	exit 1
 fi
 
@@ -49,7 +49,7 @@ cp files/usr/lib/lua/luci/view/ace/*.htm "$STAGE/luci/usr/lib/lua/luci/view/ace/
 # 「Insufficient permissions to read UCI configuration.」，整个设置页空白。
 cp files/usr/share/rpcd/acl.d/luci-app-ace.json "$STAGE/luci/usr/share/rpcd/acl.d/"
 
-# 显式修正权限（apk mkpkg 直接按文件系统权限打包）
+# 显式修正权限（与原 ipk 脚本一致：可执行文件 755，配置/页面 644）
 chmod 755 "$STAGE/ace/usr/bin/ace-engine" \
 	"$STAGE/ace/etc/init.d/ace" \
 	"$STAGE/ace/usr/share/ace/run.sh" \
@@ -62,6 +62,7 @@ chmod 644 "$STAGE/luci/usr/lib/lua/luci/controller/ace.lua" \
 
 python3 - "$ROOT" "$STAGE" "$DIST" "$ARCH" "$VER" <<'PY'
 import os, sys, subprocess, hashlib
+
 root, stage, dist, arch, ver = sys.argv[1:6]
 
 def write_script(path, body):
@@ -69,24 +70,67 @@ def write_script(path, body):
         f.write(body)
     os.chmod(path, 0o755)
 
+def detect_info_sep():
+    out = ""
+    for args in (["apk", "mkpkg", "--help"], ["apk", "mkpkg", "-h"]):
+        try:
+            p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            out += p.stdout or ""
+        except Exception:
+            pass
+    low = out.lower()
+    if "key:value" in low or "name:value" in low:
+        return ":"
+    if "key=value" in low or "name=value" in low:
+        return "="
+    return None
+
+def run_mkpkg(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if p.stdout:
+        sys.stdout.write(p.stdout)
+    if p.returncode != 0:
+        raise RuntimeError("apk mkpkg failed (%d): %s" % (p.returncode, " ".join(cmd)))
+
 def build_apk(name, version, pkgarch, depends, desc, stage_dir, scripts):
     out = os.path.join(dist, f"{name}_{version}_{pkgarch}.apk")
-    cmd = [
-        "apk", "mkpkg",
-        "--output", out,
-        "--files", stage_dir,
-        "--info", f"name:{name}",
-        "--info", f"version:{version}",
-        "--info", f"arch:{pkgarch}",
-        "--info", f"description:{desc}",
-        "--info", "license:MIT",
-    ]
-    for dep in depends.split():
-        cmd += ["--info", f"depend:{dep}"]
-    for sname, spath in scripts.items():
-        cmd += ["--script", f"{sname}:{spath}"]
-    subprocess.run(cmd, check=True)
-    print("   ", os.path.basename(out), os.path.getsize(out), "bytes")
+    detected = detect_info_sep()
+    seps = [detected] if detected else [":", "="]
+    if len(seps) == 1:
+        seps = [seps[0], "=" if seps[0] == ":" else ":"]
+
+    last_err = None
+    for sep in seps:
+        # 清理旧产物，避免残留
+        if os.path.exists(out):
+            os.remove(out)
+        cmd = [
+            "apk", "mkpkg",
+            "--output", out,
+            "--files", stage_dir,
+            "--info", f"name{sep}{name}",
+            "--info", f"version{sep}{version}",
+            "--info", f"arch{sep}{pkgarch}",
+            "--info", f"description{sep}{desc}",
+            "--info", f"license{sep}MIT",
+        ]
+        for dep in depends.split():
+            cmd += ["--info", f"depend{sep}{dep}"]
+        for sname, spath in scripts.items():
+            cmd += ["--script", f"{sname}:{spath}"]
+        try:
+            run_mkpkg(cmd)
+            print("   ", os.path.basename(out), os.path.getsize(out), "bytes")
+            return
+        except RuntimeError as e:
+            last_err = e
+            msg = str(e)
+            # 如果失败原因是 info 分隔符不对，则自动换另一种分隔符重试
+            if ("required info field 'name'" in msg or "Invalid argument" in msg) and sep != seps[-1]:
+                continue
+            raise
+    if last_err:
+        raise last_err
 
 postinst = """#!/bin/sh
 [ -x /usr/bin/ace-engine ] || chmod 755 /usr/bin/ace-engine
@@ -130,4 +174,86 @@ if uci -q show ace.main >/dev/null 2>&1; then
 		k=${kv%%=*}; v=${kv#*=}
 		[ -z "$(uci -q get ace.main.$k)" ] && uci -q set "ace.main.$k=$v"
 	done
-	uci -q commit a
+	uci -q commit ace
+fi
+ACE_VER=$(/usr/bin/ace-engine version 2>/dev/null)
+[ -n "$ACE_VER" ] && uci -q set "ace.main.version=$ACE_VER" && uci -q commit ace
+if [ -f /tmp/ace-was-running ]; then
+	rm -f /tmp/ace-was-running
+	if [ "$(uci -q get ace.main.tun)" = "1" ] || [ "$(uci -q get ace.main.enabled)" = "1" ]; then
+		/etc/init.d/ace start >/dev/null 2>&1
+	fi
+fi
+exit 0
+"""
+
+prerm = """#!/bin/sh
+if ! pidof ace-engine >/dev/null 2>&1; then
+	pgrep -f ace-engine >/dev/null 2>&1 || rm -f /tmp/ace-was-running
+fi
+: > /tmp/ace-was-running
+[ -x /etc/init.d/ace ] && /etc/init.d/ace stop >/dev/null 2>&1
+[ -f /etc/config/ace ] && cp /etc/config/ace /tmp/ace-config.upgrade.bak 2>/dev/null
+exit 0
+"""
+
+postinst_luci = """#!/bin/sh
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache 2>/dev/null
+/etc/init.d/rpcd reload >/dev/null 2>&1
+exit 0
+"""
+
+# 把包内默认配置的 md5 注进 postinst
+with open(os.path.join(root, "files", "etc", "config", "ace"), "rb") as _f:
+    _md5 = hashlib.md5(_f.read()).hexdigest()
+postinst = postinst.replace('ACE_DEFAULT_MD5=""', 'ACE_DEFAULT_MD5="%s"' % _md5)
+
+ace_meta = os.path.join(stage, "_meta_ace")
+os.makedirs(ace_meta, exist_ok=True)
+write_script(os.path.join(ace_meta, "postinst"), postinst)
+write_script(os.path.join(ace_meta, "prerm"), prerm)
+
+luci_meta = os.path.join(stage, "_meta_luci")
+os.makedirs(luci_meta, exist_ok=True)
+write_script(os.path.join(luci_meta, "postinst"), postinst_luci)
+
+# APK 架构无关包使用 noarch
+build_apk(
+    "ace", ver, arch, "libc",
+    "ACE WARP/AmneziaWG client engine and service",
+    os.path.join(stage, "ace"),
+    {
+        "post-install": os.path.join(ace_meta, "postinst"),
+        "post-upgrade": os.path.join(ace_meta, "postinst"),
+        "pre-deinstall": os.path.join(ace_meta, "prerm"),
+        "pre-upgrade": os.path.join(ace_meta, "prerm"),
+    },
+)
+
+build_apk(
+    "luci-app-ace", ver, "noarch", "libc ace luci-compat",
+    "LuCI interface for ACE",
+    os.path.join(stage, "luci"),
+    {
+        "post-install": os.path.join(luci_meta, "postinst"),
+        "post-upgrade": os.path.join(luci_meta, "postinst"),
+    },
+)
+PY
+
+echo
+echo "==> checksums"
+(cd "$DIST" && python3 - <<'PYCHK'
+import glob, hashlib
+lines = []
+for f in sorted(glob.glob("*.apk")):
+    h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+    lines.append("%s  %s" % (h, f))
+    print("  %s  %s" % (h, f))
+open("checksums.txt", "w").write("\n".join(lines) + "\n")
+PYCHK
+)
+
+echo
+echo "产物："
+ls -la "$DIST"
