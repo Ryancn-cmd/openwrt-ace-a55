@@ -7,7 +7,7 @@ set -e
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 SRC=${ACE_SRC:-$ROOT/engine}
-ARCH=${ARCH:-aarch64_cortex-a53}
+ARCH=${ARCH:-aarch64_cortex-a55}
 VER=${VER:-1.0.0}
 DIST=$ROOT/dist
 STAGE=$ROOT/build
