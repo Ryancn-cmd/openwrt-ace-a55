@@ -101,7 +101,6 @@ def build_apk(name, version, pkgarch, depends, desc, stage_dir, scripts):
 
     last_err = None
     for sep in seps:
-        # 清理旧产物，避免残留
         if os.path.exists(out):
             os.remove(out)
         cmd = [
@@ -114,8 +113,9 @@ def build_apk(name, version, pkgarch, depends, desc, stage_dir, scripts):
             "--info", f"description{sep}{desc}",
             "--info", f"license{sep}MIT",
         ]
+        # 关键修正：depend -> depends
         for dep in depends.split():
-            cmd += ["--info", f"depend{sep}{dep}"]
+            cmd += ["--info", f"depends{sep}{dep}"]
         for sname, spath in scripts.items():
             cmd += ["--script", f"{sname}:{spath}"]
         try:
@@ -125,7 +125,6 @@ def build_apk(name, version, pkgarch, depends, desc, stage_dir, scripts):
         except RuntimeError as e:
             last_err = e
             msg = str(e)
-            # 如果失败原因是 info 分隔符不对，则自动换另一种分隔符重试
             if ("required info field 'name'" in msg or "Invalid argument" in msg) and sep != seps[-1]:
                 continue
             raise
