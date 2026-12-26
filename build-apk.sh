@@ -4,7 +4,7 @@
 # 交叉编译纯 Go 引擎后，用 apk-tools >= 3.0 的 `apk mkpkg` 组装官方 ADB 容器。
 #
 # 用法：
-#   sudo -E ./build-apk.sh                        # 默认 aarch64_cortex-a55、1.30.1
+#   sudo -E ./build-apk.sh                        # 默认 aarch64_cortex-a53、1.30.1
 #   sudo -E env VER=1.30.1 ./build-apk.sh         # 指定版本号
 #   sudo -E env APK=/path/to/apk ./build-apk.sh   # 指定 apk-tools 3 可执行文件
 #
@@ -16,8 +16,10 @@ set -e
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 SRC=${ACE_SRC:-$ROOT/engine}
-# YouHua PT1500-H10 2.5G 的 CPU 是 Cortex-A55，固件用 aarch64_cortex-a55 作为 apk 架构。
-ARCH=${ARCH:-aarch64_cortex-a55}
+# YouHua PT1500-H10 2.5G 的 CPU 虽是 Cortex-A55，但 OpenONU 的 rtl9617c 目标
+# 在 target/linux/rtl9617c/Makefile 中固定 CPU_TYPE:=cortex-a53，
+# 因此固件 apk 仓库接受的架构标签是 aarch64_cortex-a53，不能用 a55。
+ARCH=${ARCH:-aarch64_cortex-a53}
 GOARCH=${GOARCH:-arm64}
 VER=${VER:-1.30.1}
 VER=${VER#v}
