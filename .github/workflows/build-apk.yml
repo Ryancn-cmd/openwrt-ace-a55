@@ -1,109 +1,168 @@
 name: Build APK
 
-# 与 ci.yml（质量门禁）互补：本工作流负责交叉编译 Alpine apk 并
-# 把产物发布到 GitHub Releases。
-# 触发方式：
-#   1) 推送 v* 标签（如 git tag v1.0.0 && git push --tags）——构建并自动创建/更新 Release；
-#   2) 手动 Dispatch——默认只出 artifact；勾选 release 后按 version 创建标签并发布。
 on:
   push:
+    branches: [main]
     tags:
-      - "v*"
+      - "apk-v*"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: "包版本号（如 1.0.0）；留空默认 1.0.0"
-        required: false
-        default: ""
-      release:
-        description: "构建完成后发布到 GitHub Releases（创建/使用 v<version> 标签）"
-        type: boolean
-        required: false
-        default: false
+        description: "APK version (e.g. 1.30.1 or 1.30.1-r1); release tag will be apk-v<version>"
+        required: true
+        default: "1.30.1"
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  apk:
-    name: Build apk (${{ matrix.arch }})
+  build-apk:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Alpine 架构名，传给 build-apk.sh 的 ARCH
-        arch: [aarch64, armv7, x86_64]
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27"
           cache-dependency-path: engine/go.sum
+
       - name: Resolve version
+        id: version
+        shell: bash
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "VER=${{ inputs.version }}" >> "$GITHUB_ENV"
-          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            echo "VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#apk-v}"
           else
-            echo "VER=1.0.0" >> "$GITHUB_ENV"
+            # 普通 main/PR 构建：取最近的 v* 版本标签，缺省回退到当前发布版本。
+            VERSION="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+            VERSION="${VERSION#v}"
+            VERSION="${VERSION:-1.30.1}"
           fi
-      - name: Build apk
+          VERSION="${VERSION#v}"
+          case "$VERSION" in
+            ""|*[!0-9A-Za-z._~-]*)
+              echo "::error::invalid APK version: $VERSION"
+              exit 1
+              ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=apk-v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "APK version: $VERSION"
+
+      - name: Install apk-tools 3 (apk mkpkg)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Alpine 官方静态构建，pinned + sha256 校验；只用来执行 `apk mkpkg`。
+          APK_TOOLS_VERSION="3.0.15-r0"
+          APK_TOOLS_SHA256="faa51811a01dac892d233192b8e11c56795f93aa97ddf1f7642e93146e358e99"
+          workdir="$RUNNER_TEMP/apk-tools"
+          mkdir -p "$workdir"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$workdir/apk-tools-static.apk" \
+            "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/apk-tools-static-${APK_TOOLS_VERSION}.apk"
+          echo "${APK_TOOLS_SHA256}  ${workdir}/apk-tools-static.apk" | sha256sum -c -
+          tar -xzf "$workdir/apk-tools-static.apk" -C "$workdir" sbin/apk.static
+          sudo install -m 0755 "$workdir/sbin/apk.static" /usr/local/bin/apk
+          apk --version
+
+      - name: Build aarch64_cortex-a55 APK
         env:
-          ARCH: ${{ matrix.arch }}
-        run: sh build-apk.sh
-      - uses: actions/upload-artifact@v4
+          VER: ${{ steps.version.outputs.version }}
+          ARCH: aarch64_cortex-a55
+          GOARCH: arm64
+          APK: /usr/local/bin/apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          # apk mkpkg 按磁盘属主写入 uid/gid，必须以 root 运行才能得到 root:root。
+          # 用 sh 显式调用，网页上传的文件没有可执行位也能构建。
+          sudo -E env "PATH=$PATH" "VER=$VER" "ARCH=$ARCH" "GOARCH=$GOARCH" "APK=$APK" sh ./build-apk.sh
+          ls -l dist
+
+      - name: Verify APK packages
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk --version
+          test -f "dist/ace_${VER}_aarch64_cortex-a55.apk"
+          test -f "dist/luci-app-ace_${VER}_noarch.apk"
+          for f in dist/*.apk; do
+            echo "== $f"
+            apk adbdump "$f" > /dev/null
+          done
+          (cd dist && sha256sum -c checksums.txt)
+          echo "--- ace metadata ---"
+          apk adbdump dist/ace_*.apk | sed -n '1,80p'
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ matrix.arch }}
-          path: dist/*.apk
+          name: openwrt-ace-apk-aarch64
+          path: |
+            dist/*.apk
+            dist/checksums.txt
           if-no-files-found: error
 
   release:
-    name: Publish to GitHub Releases
-    needs: apk
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && inputs.release)
+    needs: build-apk
+    # 推到 main、推送 apk-v* 标签或手动触发都会发布；PR 只做构建校验。
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
         with:
-          pattern: apk-*
+          name: openwrt-ace-apk-aarch64
           path: dist
-          merge-multiple: true
-      - name: Merge checksums (all archs in one file)
-        run: |
-          cd dist
-          python3 - <<'PYCHK'
-          import glob, hashlib
-          lines = []
-          for f in sorted(glob.glob("*.apk")):
-              h = hashlib.sha256(open(f, "rb").read()).hexdigest()
-              lines.append("%s  %s" % (h, f))
-              print("  %s  %s" % (h, f))
-          open("checksums.txt", "w").write("\n".join(lines) + "\n")
-          PYCHK
-      - name: Resolve release tag
-        run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
-          else
-            VER="${{ inputs.version }}"
-            [ -n "$VER" ] || VER=1.0.0
-            echo "TAG=v$VER" >> "$GITHUB_ENV"
-          fi
-      - name: Upload to GitHub Release
+
+      - name: Publish to GitHub Releases
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-apk.outputs.release_tag }}
+          VERSION: ${{ needs.build-apk.outputs.version }}
+        shell: bash
         run: |
-          # 同标签的 Release 已存在（重跑/补架构）：覆盖上传；
-          # 不存在：创建 Release，--target 顺带在当前提交上打标签。
+          set -euo pipefail
+          ls -l dist
+          (cd dist && sha256sum -c checksums.txt)
+          assets=(dist/*.apk dist/checksums.txt)
+          NOTES=$(printf '%s\n' \
+            "ACE ${VERSION} for OpenWrt / ImmortalWrt 25.12+ (apk-tools 3, aarch64_cortex-a55)." \
+            "" \
+            "- ace_${VERSION}_aarch64_cortex-a55.apk: engine + service" \
+            "- luci-app-ace_${VERSION}_noarch.apk: LuCI interface" \
+            "" \
+            "Install on the router:" \
+            "  apk add --allow-untrusted ace_${VERSION}_aarch64_cortex-a55.apk luci-app-ace_${VERSION}_noarch.apk" \
+            "" \
+            "Verify downloads: sha256sum -c checksums.txt")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" dist/* \
-              --title "ACE Alpine apk $TAG" \
-              --target "$(git rev-parse HEAD)" \
-              --generate-notes
+            gh release create "$TAG" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "ACE ${VERSION} APK (aarch64_cortex-a55)" \
+              --notes "$NOTES"
           fi
